@@ -24,8 +24,7 @@
   ],
   "dependencyDashboard": {
     "enabled": true,
-    "title": "Renovate dependency dashboard (claude-agora)",
-    "header": "**Don't tick anything yet.** Until the project's isolated build environment can regenerate the lock and run the tests, a Renovate branch has no safe route to merge. This line goes when it can."
+    "title": "Renovate dependency dashboard (claude-agora)"
   },
   "dependencyDashboardApproval": true,
   "automerge": false,
