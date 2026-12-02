@@ -24,7 +24,8 @@
   ],
   "dependencyDashboard": {
     "enabled": true,
-    "title": "Renovate dependency dashboard (claude-agora)"
+    "title": "Renovate dependency dashboard (claude-agora)",
+    "header": "**Don't tick anything yet.** Until the project's isolated build environment can regenerate the lock and run the tests, a Renovate branch has no safe route to merge. This line goes when it can."
   },
   "dependencyDashboardApproval": true,
   "automerge": false,
@@ -79,7 +80,7 @@
       ],
       "prBodyNotes": [
         "**Don't check out, install, compile, test or build this branch locally:** any of those can run code from the proposed release before it has been reviewed.",
-        "This bump is not mergeable alone: the image installs only the hash-locked `api/requirements.txt`. Regenerate it from `requirements.in` (`pip-compile --generate-hashes --allow-unsafe --strip-extras`, under the image's Python minor version) and run `tests/` in an isolated environment, then commit the lock to this branch.",
+        "This bump is not mergeable alone: the image installs only the hash-locked `api/requirements.txt`. Regenerate it from `requirements.in` (`pip-compile --generate-hashes --allow-unsafe --strip-extras`, under the image's Python minor version) and run `tests/unit/` in the project's isolated build environment, never on a developer machine (not even in a virtualenv), then commit the lock to this branch.",
         "**Before merge, review the regenerated lock diff:** only the bumped package and what it forces may move. Anything else is a separate, deliberate change. The install line `--only-binary=:all: --require-hashes` must stay."
       ]
     }
