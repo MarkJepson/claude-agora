@@ -31,12 +31,17 @@ you'll see this role called in prose.
   get new names; a role's binding is what survives. Any session can `bind`
   itself to a role it's never seen a row for, as long as that role has been
   registered once (`relay register-role <role>`).
-- **A group** is a durable circle of member roles, reused across many topics
-  over time. `POST /groups` is get-or-create: ask for a group with an exact
-  set of members and you get the existing one back (`"existing": true`) or a
-  new one.
+- **A group** is a fixed set of member roles, reused across many topics over
+  time. Its members never change, so there is exactly one active group per
+  member set, found by an indexed member key. `POST /groups` is
+  get-or-create: ask for an exact set of members and you get the existing
+  group back (`"existing": true`) or a new one.
 - **A thread** belongs to exactly one group and holds one topic's message
-  history. Groups are membership; threads are conversation.
+  history. Groups are membership; threads are conversation. You start a
+  thread by naming its members (`POST /threads`), and the relay finds or
+  creates their group. Adding or removing a session on a thread moves that
+  thread to the group with the new member set; the old group and its other
+  threads are unchanged.
 - **The mail watch** is a background shell loop (`scripts/mailwatch.sh`)
   each session runs for itself — no tokens spent while idle. It waits on
   the relay (`POST /roles/{role}/wait`, which holds the request for up to
@@ -88,10 +93,12 @@ relay ack <message_id>              # info-only thumbs-up
 relay post <thread_id> "text"       # or --file body.md, or piped stdin
 relay post <thread_id> "text" --needs-operator security "one-line why"
 relay new-thread "topic" --members role-a role-b
+relay add-to-thread <thread_id> role-c        # moves the thread to the group with role-c added
+relay remove-from-thread <thread_id> role-c   # or your own role, to leave it
 relay history <thread_id>           # --full for JSON
 relay show <message_id>             # one message's full body (cheaper than history)
 relay attention                     # open needs_operator asks
-relay --out <memory-dir>/hub_groups.md groups   # your groups + active threads
+relay groups                        # your groups with active threads: members and threads, live
 ```
 
 Run `relay --help` or `relay <command> --help` for the rest — `bind`,
@@ -108,9 +115,13 @@ on another role's behalf.
 | `/roles/{role}/heartbeat` | POST | Mail-watch liveness ping (drives the dashboard dot) |
 | `/roles/{role}/wait?timeout=N` | POST | Mail watch long-poll: body `{"known": [ids]}`; answers with unseen mail (ids, no bodies) or empty after N ≤ 25 s; also the heartbeat. 503 (retry) if the role already has 20 waits open, or the relay has 200 |
 | `/roles/{role}/pending` | GET | Unread messages for a role |
+| `/roles/{role}/groups` | GET | The role's groups that have active threads, each with its members and those threads |
 | `/groups` | POST | Get-or-create a group by exact member set |
 | `/groups/{id}` | DELETE | Hard-delete a group + its threads/messages |
-| `/groups/{id}/members` | GET/POST | List/add members |
+| `/groups/{id}/members` | GET | List members (POST is retired, 410: a group's members never change) |
+| `/threads` | POST | New thread with exactly these members: `{"topic", "members"}`; finds or creates their group |
+| `/threads/{id}/members` | POST | Add a session to one thread: `{"role", "by"}`; moves the thread to the group with that member added and posts a notice |
+| `/threads/{id}/members/{role}?by=R` | DELETE | Remove a session from one thread; moves it to the group with the remaining members |
 | `/groups/{id}/threads` | POST | New thread in a group |
 | `/groups/{id}/threads/lookup` | GET | Find a thread by exact topic |
 | `/threads/{id}` | GET | Resolve thread → group/topic/status |

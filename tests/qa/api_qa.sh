@@ -90,11 +90,11 @@ if [ -z "$PRE" ]; then eq "one-member group created (existing=false)" "$(echo "$
 else eq "one-member group reused (existing=true)" "$(echo "$R" | jq -c '[.group_id,.existing]')" "[$PRE,true]"; fi
 eq "one-member group: same set again -> existing" "$(post /groups "{\"members\":[\"$ME\"]}" | jq -c '[.group_id,.existing]')" "[$G,true]"
 eq "members"                   "$(curl -s $A/groups/$G/members | jq -c .members)" "[\"$ME\"]"
-eq "add operator as member 422"    "$(code -X POST $A/groups/$G/members -H 'Content-Type: application/json' -d '{"role":"operator"}')" 422
 T=$(post /groups/$G/threads '{"topic":"QA run (coordinator-claude only, auto-deleted)"}' | jq -r .thread_id)
 [ "$T" -gt 0 ] 2>/dev/null && ok "create thread ($T)" || bad "create thread" "$T"
 eq "thread info group"         "$(curl -s $A/threads/$T | jq -r .group_id)" "$G"
 eq "role groups lists thread"  "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .threads[] | select(.thread_id==$T) | .thread_id]")" "[$T]"
+eq "role groups lists members" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .members]")" "[[\"$ME\"]]"
 eq "role groups unknown role 404" "$(code $A/roles/totally-unregistered-role/groups)" 404
 eq "lookup by topic"           "$(curl -s -G $A/groups/$G/threads/lookup --data-urlencode 'topic=QA run (coordinator-claude only, auto-deleted)' | jq -r .thread_id)" "$T"
 # Storage-engine specifics: 4-byte characters, case-sensitive text, the
@@ -109,6 +109,39 @@ eq "concurrent group get-or-create -> one group" "$(echo "$RACE" | jq -r .group_
 RACE_NEW=$(echo "$RACE" | jq -r 'select(.existing==false) | .group_id' | head -1)
 [ "$(echo "$RACE" | jq -r 'select(.existing==false)' | grep -c group_id)" -le 1 ] && ok "at most one of the racers created it" || bad "at most one of the racers created it" "$RACE"
 [ -n "$RACE_NEW" ] && curl -s -o /dev/null -X DELETE -H 'X-Relay-Client: qa' $A/groups/$RACE_NEW   # only remove a group this run created
+echo "== thread members (a group's members never change; a thread moves)"
+eq "add member to a group retired 410" "$(code -X POST $A/groups/$G/members -H 'Content-Type: application/json' -d '{"role":"architect-claude"}')" 410
+eq "new groups get a member key" "$(db "SELECT member_key = SHA2('$ME', 256) FROM \`groups\` WHERE group_id = $G")" 1
+eq "member lookup uses the unique index" "$(db "EXPLAIN SELECT group_id FROM \`groups\` WHERE member_key = SHA2('$ME', 256) AND status = 'active'" | awk -F'\t' '{print $6}')" groups_member_key
+eq "second active group with the same members refused by the database" "$(db "INSERT INTO \`groups\` (member_key) SELECT member_key FROM \`groups\` WHERE group_id = $G" 2>&1 | grep -c 'Duplicate entry')" 1
+NT=$(post /threads '{"topic":"QA thread members (coordinator-claude only, auto-deleted)","members":["coordinator-claude"]}')
+NTT=$(echo "$NT" | jq -r .thread_id)
+eq "new thread finds the existing group" "$(echo "$NT" | jq -c '[.group_id, .group_existing, .members]')" "[$G,true,[\"$ME\"]]"
+eq "new thread empty members 422" "$(code -X POST $A/threads -H 'Content-Type: application/json' -d '{"topic":"x","members":[]}')" 422
+eq "new thread with operator 422" "$(code -X POST $A/threads -H 'Content-Type: application/json' -d '{"topic":"x","members":["coordinator-claude","operator"]}')" 422
+eq "new thread unregistered member 404" "$(code -X POST $A/threads -H 'Content-Type: application/json' -d '{"topic":"x","members":["coordinator-claude","totally-unregistered-role"]}')" 404
+AD=$(post /threads/$NTT/members '{"role":"observability-claude","by":"coordinator-claude"}')
+AG=$(echo "$AD" | jq -r .group_id)
+eq "add moves the thread to the group with the new member set" "$(echo "$AD" | jq -c '[.moved, .members]')" '[true,["coordinator-claude","observability-claude"]]'
+eq "  ...and the thread is in that group" "$(curl -s $A/threads/$NTT | jq -r .group_id)" "$AG"
+eq "  ...whose members are exactly that set" "$(curl -s $A/groups/$AG/members | jq -c '.members | sort')" '["coordinator-claude","observability-claude"]'
+eq "  ...the old group keeps its members" "$(curl -s $A/groups/$G/members | jq -c .members)" "[\"$ME\"]"
+eq "  ...the new member gets the notice" "$(curl -s "$A/roles/observability-claude/pending?peek=true" | jq -c "[.pending[] | select(.thread_id==$NTT) | .message_id]")" "[$(echo "$AD" | jq -r .notice_message_id)]"
+eq "add a current member: no move" "$(post /threads/$NTT/members '{"role":"observability-claude","by":"coordinator-claude"}' | jq -c '[.moved, .group_id]')" "[false,$AG]"
+eq "add by a non-member 403" "$(code -X POST $A/threads/$NTT/members -H 'Content-Type: application/json' -d '{"role":"security-claude","by":"architect-claude"}')" 403
+eq "add operator 422" "$(code -X POST $A/threads/$NTT/members -H 'Content-Type: application/json' -d '{"role":"operator","by":"coordinator-claude"}')" 422
+eq "add unregistered role 404" "$(code -X POST $A/threads/$NTT/members -H 'Content-Type: application/json' -d '{"role":"totally-unregistered-role","by":"coordinator-claude"}')" 404
+eq "add to missing thread 404" "$(code -X POST $A/threads/999999/members -H 'Content-Type: application/json' -d '{"role":"observability-claude","by":"coordinator-claude"}')" 404
+RM=$(curl -s -X DELETE -H 'X-Relay-Client: qa' "$A/threads/$NTT/members/observability-claude?by=coordinator-claude")
+eq "remove moves the thread back to the existing group" "$(echo "$RM" | jq -c '[.group_id, .group_existing, .members]')" "[$G,true,[\"$ME\"]]"
+eq "  ...the removed member's mail on it is no longer pending" "$(curl -s "$A/roles/observability-claude/pending?peek=true" | jq -c "[.pending[] | select(.thread_id==$NTT)] | length")" 0
+eq "remove a non-member 404" "$(code -X DELETE "$A/threads/$NTT/members/observability-claude?by=coordinator-claude")" 404
+eq "remove the only member 422" "$(code -X DELETE "$A/threads/$NTT/members/coordinator-claude?by=coordinator-claude")" 422
+post /threads/$NTT/archive '{}' >/dev/null
+eq "add to an archived thread 409" "$(code -X POST $A/threads/$NTT/members -H 'Content-Type: application/json' -d '{"role":"observability-claude","by":"coordinator-claude"}')" 409
+# The {coordinator-claude, observability-claude} group: delete it only if this
+# run created it (it holds no threads now).
+[ "$(echo "$AD" | jq -r .group_existing)" = false ] && curl -s -o /dev/null -X DELETE -H 'X-Relay-Client: qa' "$A/groups/$AG"
 eq "post to missing thread 404" "$(code -X POST $A/threads/999999/messages -H 'Content-Type: application/json' -d '{"sender_role":"coordinator-claude","body":"x"}')" 404
 eq "unregistered sender 404"    "$(code -X POST $A/threads/$T/messages -H 'Content-Type: application/json' -d '{"sender_role":"totally-unregistered-role","body":"x"}')" 404
 eq "unregistered bind 404"      "$(code -X POST $A/roles/totally-unregistered-role/bind -H 'Content-Type: application/json' -d '{"session_name":"x"}')" 404
@@ -329,7 +362,13 @@ $W nonexistent-role 1 1 >/dev/null 2>&1; eq "never-bound role (nonexistent-role)
 echo "== archive"
 eq "archive"                   "$(post /threads/$T/archive '{}')" '{"ok":true}'
 eq "role groups drops archived thread" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .threads[] | select(.thread_id==$T)] | length")" 0
-eq "role groups keeps empty group" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G)] | length")" 1
+# A group with no threads at all (a member set used nowhere else in this
+# suite): left out, since there is nothing in it to read or post to.
+# Deleted again only if this run created it.
+EGR=$(post /groups '{"members":["coordinator-claude","security-claude","observability-claude"]}')
+EG=$(echo "$EGR" | jq -r .group_id)
+eq "role groups omits group with no active threads" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$EG)] | length")" 0
+[ "$(echo "$EGR" | jq -r .existing)" = false ] && curl -s -o /dev/null -X DELETE -H 'X-Relay-Client: qa' "$A/groups/$EG"
 eq "post to archived 409"      "$(code -X POST $A/threads/$T/messages -H 'Content-Type: application/json' -d '{"sender_role":"coordinator-claude","body":"x"}')" 409
 eq "history still readable"    "$(curl -s $A/threads/$T/history | jq '.messages|length>0')" true
 T_REOPEN=$(post /groups/$G/threads '{"topic":"QA run (coordinator-claude only, auto-deleted)"}' | jq -r .thread_id)

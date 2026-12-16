@@ -171,6 +171,7 @@ async def startup() -> None:
     pool = await agora_db.create_pool(DATABASE_URL, min_size=1, max_size=int(os.environ.get("DATABASE_POOL_MAX", "4")))
     async with pool.acquire() as conn:
         await agora_db.apply_schema(conn, SCHEMA_PATH)
+        await _backfill_member_keys(conn)
     global _sweep_task
     sweep.notify = _notify
     if sweep.enabled():
@@ -207,6 +208,17 @@ class CreateThreadRequest(BaseModel):
 
 class AddMemberRequest(BaseModel):
     role: str
+
+
+class NewThreadRequest(BaseModel):
+    topic: str = Field(max_length=300)
+    members: list[str] = Field(min_length=1, max_length=64)
+
+
+class ThreadMemberRequest(BaseModel):
+    role: str
+    # The member making the change: the thread's notice is posted as them.
+    by: str
 
 
 AttentionKind = Literal["decision", "approval", "security", "bug", "other"]
@@ -352,51 +364,202 @@ async def get_role_binding(role: str):
     return dict(row)
 
 
-@app.post("/groups")
-@retry_on_db_error
-async def create_group(req: CreateGroupRequest):
-    """Get or create the group for exactly this set of members. A group is
-    a durable circle of member sessions with no topic of its own; if an
-    active group already has exactly these current members, that one is
-    returned with existing=true instead of creating a duplicate (design decision,
-    2026-09-26). Add a thread to it rather than making a new circle."""
-    members = sorted(set(req.members))
+def _member_key(members) -> str:
+    """The key a group's member set is found by: SHA-256 (hex) of the
+    sorted roles joined with ','. Role names never contain ','."""
+    return hashlib.sha256(",".join(sorted(set(members))).encode()).hexdigest()
+
+
+async def _backfill_member_keys(conn: agora_db.Conn) -> None:
+    """Key the groups made before groups had a member key, once: when no
+    group has a key yet. Of two active groups with the same members (the
+    old add-member call could make them), only the lowest group_id gets the
+    key, so the unique index holds; the other keeps working for its threads
+    but is no longer found by member set, and is logged."""
+    if await conn.fetchval("SELECT 1 FROM `groups` WHERE member_key IS NOT NULL LIMIT 1"):
+        return
+    rows = await conn.fetch(
+        "SELECT g.group_id, gm.role FROM `groups` g "
+        "JOIN group_members gm ON gm.group_id = g.group_id AND gm.left_at IS NULL "
+        "WHERE g.status = 'active' ORDER BY g.group_id"
+    )
+    members: dict[int, list[str]] = {}
+    for r in rows:
+        members.setdefault(r["group_id"], []).append(r["role"])
+    first: dict[str, int] = {}
+    async with conn.transaction():
+        for group_id in sorted(members):
+            key = _member_key(members[group_id])
+            if key in first:
+                log.warning("group %s has the same members as group %s; not keyed", group_id, first[key])
+                continue
+            first[key] = group_id
+            await conn.execute("UPDATE `groups` SET member_key = $1 WHERE group_id = $2", key, group_id)
+    log.info("member keys set on %d group(s)", len(first))
+
+
+async def _prepare_member_set_lock(conn: agora_db.Conn, members: list[str]) -> str:
+    """Make sure the lock row for this member set exists. Call it OUTSIDE the
+    transaction: doing the INSERT IGNORE inside it takes a shared lock that the
+    FOR UPDATE then upgrades, and racing callers deadlock."""
+    lock_name = hashlib.md5(",".join(members).encode()).hexdigest()
+    await conn.execute("INSERT IGNORE INTO group_locks (name) VALUES ($1)", lock_name)
+    return lock_name
+
+
+async def _group_for_members(conn: agora_db.Conn, members: list[str], lock_name: str) -> tuple[int, bool]:
+    """(group_id, existing) for the active group with exactly these members,
+    creating it if there is none. Call inside a transaction, after
+    _prepare_member_set_lock(members): the row lock serialises callers asking
+    for the same set, and the unique index on member_key is the
+    database's own guarantee of one active (keyed) group per set. The lookup
+    is one unique-index probe, however many groups there are."""
+    await conn.fetchval("SELECT name FROM group_locks WHERE name = $1 FOR UPDATE", lock_name)
+    key = _member_key(members)
+    existing = await conn.fetchval(
+        "SELECT group_id FROM `groups` WHERE member_key = $1 AND status = 'active'", key,
+    )
+    if existing is not None:
+        return existing, True
+    group_id = await conn.insert("INSERT INTO `groups` (member_key) VALUES ($1)", key)
+    for role in members:
+        await conn.execute("INSERT INTO group_members (group_id, role) VALUES ($1, $2)", group_id, role)
+    return group_id, False
+
+
+def _clean_members(members: list[str]) -> list[str]:
+    members = sorted(set(members))
     if OPERATOR in members:
         _reject_operator(OPERATOR, "be a group member")
     if not members:
         raise HTTPException(422, "members must not be empty")
+    return members
+
+
+@app.post("/groups")
+@retry_on_db_error
+async def create_group(req: CreateGroupRequest):
+    """Get or create the group for exactly this set of members. A group is
+    a fixed set of member sessions with no topic of its own: its members
+    never change (a thread changes its members by moving to another group,
+    see POST /threads/{id}/members), so there is one active group per member
+    set, found by its member key. To start a conversation, POST /threads
+    does this and creates the thread in one call."""
+    members = _clean_members(req.members)
     async with pool.acquire() as conn:
-        # Serialise concurrent requests for the same member set, so two
-        # callers can't both miss the lookup and create twins: an exclusive
-        # row lock per member set (not GET_LOCK, which is not shared between
-        # nodes of a replicated database). The row is created OUTSIDE the transaction: doing the
-        # INSERT IGNORE inside it takes a shared lock that the FOR UPDATE
-        # then upgrades, and racing callers deadlock.
-        lock_name = hashlib.md5(",".join(members).encode()).hexdigest()
-        await conn.execute("INSERT IGNORE INTO group_locks (name) VALUES ($1)", lock_name)
+        lock_name = await _prepare_member_set_lock(conn, members)
         async with conn.transaction():
-            await conn.fetchval("SELECT name FROM group_locks WHERE name = $1 FOR UPDATE", lock_name)
             await _require_roles_exist(conn, members)
-            # Exactly these current members: as many active members as the
-            # request has, and all of them from the request.
-            existing = await conn.fetchval(
-                f"""SELECT g.group_id FROM `groups` g
-                   JOIN group_members gm ON gm.group_id = g.group_id AND gm.left_at IS NULL
-                   WHERE g.status = 'active'
-                   GROUP BY g.group_id
-                   HAVING COUNT(*) = $1 AND SUM(gm.role IN ({ph(2, len(members))})) = $1
-                   ORDER BY g.group_id LIMIT 1""",
-                len(members), *members,
+            group_id, existing = await _group_for_members(conn, members, lock_name)
+    return {"group_id": group_id, "existing": existing}
+
+
+@app.post("/threads")
+@retry_on_db_error
+async def new_thread(req: NewThreadRequest):
+    """Start a thread with exactly these members: the relay finds the group
+    with those members, or creates it, and creates the thread in it, in one
+    transaction. Include your own role in members."""
+    members = _clean_members(req.members)
+    async with pool.acquire() as conn:
+        lock_name = await _prepare_member_set_lock(conn, members)
+        async with conn.transaction():
+            await _require_roles_exist(conn, members)
+            group_id, existing = await _group_for_members(conn, members, lock_name)
+            thread_id = await conn.insert(
+                "INSERT INTO threads (group_id, topic) VALUES ($1, $2)", group_id, req.topic,
             )
-            if existing is not None:
-                return {"group_id": existing, "existing": True}
-            group_id = await conn.insert("INSERT INTO `groups` (created_from) VALUES (NULL)")
-            for role in members:
-                await conn.execute(
-                    "INSERT INTO group_members (group_id, role) VALUES ($1, $2)",
-                    group_id, role,
-                )
-    return {"group_id": group_id, "existing": False}
+    return {"thread_id": thread_id, "group_id": group_id, "group_existing": existing,
+            "members": members}
+
+
+async def _thread_members(conn: agora_db.Conn, thread_id: int) -> tuple[int, str, list[str]]:
+    """(group_id, status, current members) of a thread; 404 if it doesn't exist."""
+    row = await conn.fetchrow("SELECT group_id, status FROM threads WHERE thread_id = $1", thread_id)
+    if row is None:
+        raise HTTPException(404, f"thread {thread_id} does not exist")
+    rows = await conn.fetch(
+        "SELECT role FROM group_members WHERE group_id = $1 AND left_at IS NULL ORDER BY role",
+        row["group_id"],
+    )
+    return row["group_id"], row["status"], [r["role"] for r in rows]
+
+
+async def _post_notice(conn: agora_db.Conn, thread_id: int, sender: str, body: str,
+                       recipients: list[str]) -> int:
+    """A plain message in the thread, delivered to recipients (as log_message does)."""
+    message_id = await conn.insert(
+        "INSERT INTO messages (thread_id, sender_role, body) VALUES ($1, $2, $3)",
+        thread_id, sender, body,
+    )
+    for role in recipients:
+        await conn.execute(
+            "INSERT INTO deliveries (message_id, recipient_role, delivered_at) VALUES ($1, $2, NULL)",
+            message_id, role,
+        )
+    await _touch(conn, sender, f"posted #{message_id}")
+    return message_id
+
+
+async def _change_thread_members(thread_id: int, role: str, by: str, add: bool) -> dict:
+    """Move the thread to the group with exactly its current members plus
+    (add) or minus (remove) role, finding or creating that group. The old
+    group and its other threads are unchanged. A notice is posted in the
+    thread as `by`, to the new member set."""
+    _reject_operator(role, "be a thread member")
+    _reject_operator(by, "change a thread's members")
+    async with pool.acquire() as conn:
+        # Work out the target set first: its lock row must be created outside
+        # the transaction. Inside, the thread row is locked and re-read; if it
+        # moved in between, the caller retries.
+        old_group, status, members = await _thread_members(conn, thread_id)
+        if status == "archived":
+            raise HTTPException(409, f"thread {thread_id} is archived")
+        if by not in members:
+            raise HTTPException(403, f"{by} is not a member of thread {thread_id}")
+        if add and role in members:
+            return {"thread_id": thread_id, "group_id": old_group, "moved": False, "members": members}
+        if not add and role not in members:
+            raise HTTPException(404, f"{role} is not a member of thread {thread_id}")
+        target = sorted({*members, role}) if add else [m for m in members if m != role]
+        if not target:
+            raise HTTPException(422, f"{role} is the thread's only member; archive the thread instead")
+        lock_name = await _prepare_member_set_lock(conn, target)
+        async with conn.transaction():
+            await _require_roles_exist(conn, [role])
+            current = await conn.fetchval(
+                "SELECT group_id FROM threads WHERE thread_id = $1 FOR UPDATE", thread_id,
+            )
+            if current != old_group:
+                raise HTTPException(409, f"thread {thread_id}'s members changed meanwhile; try again")
+            verb = "added" if add else "removed"
+            body = f"{by} {verb} **{role}** {'to' if add else 'from'} this thread."
+            new_group, existing = await _group_for_members(conn, target, lock_name)
+            await conn.execute("UPDATE threads SET group_id = $1 WHERE thread_id = $2", new_group, thread_id)
+            notice = await _post_notice(conn, thread_id, by, body, target)
+    _notify([r for r in target if r != by])
+    return {"thread_id": thread_id, "group_id": new_group, "group_existing": existing,
+            "moved": True, "members": target, "notice_message_id": notice}
+
+
+@app.post("/threads/{thread_id}/members")
+@retry_on_db_error
+async def add_thread_member(thread_id: int, req: ThreadMemberRequest):
+    """Add a session to one thread: the thread moves to the group with its
+    current members plus that session (an existing one, or a new one). The
+    new member reads the earlier messages with the thread's history; only
+    messages from now on are delivered to it. Adding a current member
+    changes nothing."""
+    return await _change_thread_members(thread_id, req.role, req.by, add=True)
+
+
+@app.delete("/threads/{thread_id}/members/{role}")
+@retry_on_db_error
+async def remove_thread_member(thread_id: int, role: str, by: str):
+    """Remove a session from one thread (by itself or another member): the
+    thread moves to the group with its remaining members. The removed
+    session's unread mail on the thread no longer shows as pending."""
+    return await _change_thread_members(thread_id, role, by, add=False)
 
 
 @app.delete("/groups/{group_id}")
@@ -439,11 +602,13 @@ async def delete_group(group_id: int):
 
 @app.get("/roles/{role}/groups")
 async def role_groups(role: str):
-    """The role's current groups, each with its ACTIVE threads: the one call
-    that replaces sessions walking /groups/{id}/members and /threads/{id}
-    to build their hub_groups.md memory file. Read-only. Groups the role has
-    left (left_at set) and archived threads are left out; a group with no
-    active threads is still listed, so the role knows it is a member."""
+    """The role's groups that have ACTIVE threads, each with its current
+    members and those threads, read live: sessions call this instead of
+    keeping a copy in a memory file, which goes stale. A group with no
+    active threads is left out: nothing in it to read or post to, and a
+    thread is started by naming its members, not a group. Read-only. Groups
+    the role has left (left_at set), members who have left, and archived
+    threads are left out too."""
     async with pool.acquire() as conn:
         if not await conn.fetchval("SELECT 1 FROM roles WHERE role = $1", role):
             raise HTTPException(404, f"role {role} does not exist")
@@ -455,12 +620,24 @@ async def role_groups(role: str):
             "ORDER BY g.group_id, t.thread_id",
             role,
         )
+        member_rows = await conn.fetch(
+            "SELECT o.group_id, o.role "
+            "FROM group_members m JOIN `groups` g ON g.group_id = m.group_id "
+            "JOIN group_members o ON o.group_id = m.group_id AND o.left_at IS NULL "
+            "WHERE m.role = $1 AND m.left_at IS NULL AND g.status = 'active' "
+            "ORDER BY o.group_id, o.role",
+            role,
+        )
     groups: dict[int, dict] = {}
     for r in rows:
-        g = groups.setdefault(r["group_id"], {"group_id": r["group_id"], "threads": []})
+        g = groups.setdefault(r["group_id"],
+                              {"group_id": r["group_id"], "members": [], "threads": []})
         if r["thread_id"] is not None:
             g["threads"].append({"thread_id": r["thread_id"], "topic": r["topic"]})
-    return {"role": role, "groups": list(groups.values())}
+    for r in member_rows:
+        if r["group_id"] in groups:
+            groups[r["group_id"]]["members"].append(r["role"])
+    return {"role": role, "groups": [g for g in groups.values() if g["threads"]]}
 
 
 @app.get("/groups/{group_id}/members")
@@ -477,29 +654,14 @@ async def group_members(group_id: int):
 
 
 @app.post("/groups/{group_id}/members")
-@retry_on_db_error
 async def add_member(group_id: int, req: AddMemberRequest):
-    _reject_operator(req.role, "be a group member")
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            await _require_roles_exist(conn, [req.role])
-            exists = await conn.fetchval("SELECT 1 FROM `groups` WHERE group_id = $1", group_id)
-            if not exists:
-                raise HTTPException(404, f"group {group_id} does not exist")
-            already = await conn.fetchval(
-                "SELECT 1 FROM group_members WHERE group_id = $1 AND role = $2 AND left_at IS NULL",
-                group_id, req.role,
-            )
-            # ON DUPLICATE KEY covers both a genuine re-add (no-op, already a
-            # member) and rejoining after having left (left_at is reset).
-            await conn.execute(
-                """INSERT INTO group_members (group_id, role) VALUES ($1, $2)
-                   ON DUPLICATE KEY UPDATE left_at = NULL""",
-                group_id, req.role,
-            )
-    if not already:
-        _notify([req.role])   # joining can make unread mail visible to its wait
-    return {"ok": True}
+    """Retired: a group's members never change, so there is one group per
+    member set. Add a session to a thread instead (POST
+    /threads/{id}/members), which moves that thread to the right group."""
+    raise HTTPException(
+        410, "a group's members can't change; add the session to a thread instead: "
+             "POST /threads/{thread_id}/members {\"role\": ..., \"by\": ...} (relay add-to-thread)"
+    )
 
 
 @app.post("/groups/{group_id}/threads")
