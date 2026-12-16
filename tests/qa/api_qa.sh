@@ -350,9 +350,15 @@ grep -q "msg $UND " /tmp/qa_watch4 && ok "  ...and names it" || bad "  ...and na
 timeout 20 $W $ME $FUT 2 >/tmp/qa_watch3; RC=$?; wait
 eq "id <= after that appears later wakes" "$RC" 0
 grep -q "msg $(jq -r .message_id /tmp/qa_trig2) " /tmp/qa_watch3 && ok "  ...and names it" || bad "  ...and names it" "$(cat /tmp/qa_watch3)"
+# Both modes record a heartbeat. Polling (MAILWATCH_WAIT=0) posts one each
+# interval and records that interval; the default long-poll records each
+# /wait call as the heartbeat, with interval = the wait's timeout.
 HB0=$(db "SELECT heartbeat_at FROM roles WHERE role='$ME'")
-sleep 1; timeout 4 $W $ME 999999999 1 >/dev/null 2>&1
-eq "watch loop sends heartbeats" "$(db "SELECT heartbeat_at > '$HB0' AND heartbeat_interval = 1 FROM roles WHERE role='$ME'")" 1
+sleep 1; MAILWATCH_WAIT=0 timeout 4 $W $ME 999999999 1 >/dev/null 2>&1
+eq "polling watch sends heartbeats (interval 1)" "$(db "SELECT heartbeat_at > '$HB0' AND heartbeat_interval = 1 FROM roles WHERE role='$ME'")" 1
+HB0=$(db "SELECT heartbeat_at FROM roles WHERE role='$ME'")
+sleep 1; MAILWATCH_WAIT=2 timeout 5 $W $ME 999999999 1 >/dev/null 2>&1
+eq "long-poll watch sends heartbeats (interval = wait 2)" "$(db "SELECT heartbeat_at > '$HB0' AND heartbeat_interval = 2 FROM roles WHERE role='$ME'")" 1
 post "/roles/$ME/heartbeat?interval=20" '{}' >/dev/null
 RELAY_URL=http://127.0.0.1:1 timeout 5 $W $ME 0 1 >/dev/null 2>&1; eq "keeps waiting when relay down" "$?" 124
 eq "usage error"               "$($W 2>&1 >/dev/null | grep -c usage)" 1
