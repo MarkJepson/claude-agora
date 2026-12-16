@@ -331,11 +331,11 @@ echo "== archive"
 eq "archive"                   "$(post /threads/$T/archive '{}')" '{"ok":true}'
 eq "role groups drops archived thread" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .threads[] | select(.thread_id==$T)] | length")" 0
 # A group with no threads at all (a member set used nowhere else in this
-# suite): still listed, with its members, so a thread can be started in it.
+# suite): left out, since there is nothing in it to read or post to.
 # Deleted again only if this run created it.
 EGR=$(post /groups '{"members":["coordinator-claude","security-claude","observability-claude"]}')
 EG=$(echo "$EGR" | jq -r .group_id)
-eq "role groups lists empty group with members" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$EG) | [.members, (.threads|length)]]")" '[[["coordinator-claude","observability-claude","security-claude"],0]]'
+eq "role groups omits group with no active threads" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$EG)] | length")" 0
 [ "$(echo "$EGR" | jq -r .existing)" = false ] && curl -s -o /dev/null -X DELETE -H 'X-Relay-Client: qa' "$A/groups/$EG"
 eq "post to archived 409"      "$(code -X POST $A/threads/$T/messages -H 'Content-Type: application/json' -d '{"sender_role":"coordinator-claude","body":"x"}')" 409
 eq "history still readable"    "$(curl -s $A/threads/$T/history | jq '.messages|length>0')" true

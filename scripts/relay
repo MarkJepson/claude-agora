@@ -210,8 +210,8 @@ def group_members(group_id: int) -> list[str]:
 
 
 def get_role_groups(role: str) -> list[dict]:
-    """The role's groups, each with its members and active threads (see
-    GET /roles/{role}/groups)."""
+    """The role's groups that have active threads, each with its members and
+    those threads (see GET /roles/{role}/groups)."""
     return _request("GET", f"/roles/{role}/groups")["groups"]
 
 
@@ -514,7 +514,7 @@ def _cmd_groups(args) -> None:
         print(json.dumps(groups, indent=2))
         return
     if not groups:
-        print("No groups.")
+        print("No groups with active threads.")
         return
     for g in groups:
         print(f"- group {g['group_id']} (members: {', '.join(g['members'])})")
@@ -606,8 +606,8 @@ def _cli() -> None:
     sh.add_argument("--full", action="store_true", help="print full JSON instead")
     sh.set_defaults(func=_cmd_show)
 
-    gr = sub.add_parser("groups", help="your groups, with their members and active threads, "
-                                       "read live (no need to keep a copy)")
+    gr = sub.add_parser("groups", help="your groups that have active threads, with their members "
+                                       "and those threads, read live (no need to keep a copy)")
     gr.add_argument("--full", action="store_true", help="print JSON instead")
     gr.set_defaults(func=_cmd_groups)
 

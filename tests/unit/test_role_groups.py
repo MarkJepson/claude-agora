@@ -1,6 +1,6 @@
-"""GET /roles/{role}/groups (api/main.py role_groups): every group the role
-is in, with its members and active threads, read live. A group with no
-active threads is still listed, with its members. No database needed: a fake
+"""GET /roles/{role}/groups (api/main.py role_groups): the role's groups that
+have active threads, each with its members and those threads, read live.
+A group with no active threads is left out. No database needed: a fake
 pool stands in for MariaDB. Run from the repo root with the API's
 dependencies:
 
@@ -78,11 +78,10 @@ class RoleGroups(unittest.TestCase):
             "threads": [{"thread_id": 10, "topic": "first"},
                         {"thread_id": 11, "topic": "second"}]})
 
-    def test_group_with_no_active_threads_is_listed_with_members(self):
+    def test_group_with_no_active_threads_is_left_out(self):
         out = get(FakePool(ROWS, MEMBERS))
-        self.assertEqual([g["group_id"] for g in out["groups"]], [1, 2, 3])
-        self.assertEqual(out["groups"][1], {"group_id": 2, "members": ["b", "c", "r"],
-                                            "threads": []})
+        self.assertEqual([g["group_id"] for g in out["groups"]], [1, 3])
+        self.assertEqual(out["groups"][1]["members"], ["r"])
 
     def test_no_groups(self):
         self.assertEqual(get(FakePool())["groups"], [])

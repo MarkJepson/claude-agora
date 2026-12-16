@@ -439,13 +439,13 @@ async def delete_group(group_id: int):
 
 @app.get("/roles/{role}/groups")
 async def role_groups(role: str):
-    """Every group the role is in, with its current members and its ACTIVE
-    threads, read live: sessions call this instead of keeping a copy in a
-    memory file, which goes stale. A group with no active threads is still
-    listed, with its members, so a session can start a thread in it (POST
-    /groups with the same member set reuses it). Read-only. Groups the role
-    has left (left_at set), members who have left, and archived threads are
-    left out."""
+    """The role's groups that have ACTIVE threads, each with its current
+    members and those threads, read live: sessions call this instead of
+    keeping a copy in a memory file, which goes stale. A group with no
+    active threads is left out: nothing in it to read or post to, and a
+    thread is started by naming its members, not a group. Read-only. Groups
+    the role has left (left_at set), members who have left, and archived
+    threads are left out too."""
     async with pool.acquire() as conn:
         if not await conn.fetchval("SELECT 1 FROM roles WHERE role = $1", role):
             raise HTTPException(404, f"role {role} does not exist")
@@ -474,7 +474,7 @@ async def role_groups(role: str):
     for r in member_rows:
         if r["group_id"] in groups:
             groups[r["group_id"]]["members"].append(r["role"])
-    return {"role": role, "groups": list(groups.values())}
+    return {"role": role, "groups": [g for g in groups.values() if g["threads"]]}
 
 
 @app.get("/groups/{group_id}/members")
