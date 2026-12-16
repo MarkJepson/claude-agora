@@ -95,6 +95,7 @@ T=$(post /groups/$G/threads '{"topic":"QA run (coordinator-claude only, auto-del
 [ "$T" -gt 0 ] 2>/dev/null && ok "create thread ($T)" || bad "create thread" "$T"
 eq "thread info group"         "$(curl -s $A/threads/$T | jq -r .group_id)" "$G"
 eq "role groups lists thread"  "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .threads[] | select(.thread_id==$T) | .thread_id]")" "[$T]"
+eq "role groups lists members" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .members]")" "[[\"$ME\"]]"
 eq "role groups unknown role 404" "$(code $A/roles/totally-unregistered-role/groups)" 404
 eq "lookup by topic"           "$(curl -s -G $A/groups/$G/threads/lookup --data-urlencode 'topic=QA run (coordinator-claude only, auto-deleted)' | jq -r .thread_id)" "$T"
 # Storage-engine specifics: 4-byte characters, case-sensitive text, the
@@ -330,14 +331,11 @@ echo "== archive"
 eq "archive"                   "$(post /threads/$T/archive '{}')" '{"ok":true}'
 eq "role groups drops archived thread" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$G) | .threads[] | select(.thread_id==$T)] | length")" 0
 # A group with no threads at all (a member set used nowhere else in this
-# suite): left out by default, listed with include_empty. Deleted again only
-# if this run created it.
+# suite): still listed, with its members, so a thread can be started in it.
+# Deleted again only if this run created it.
 EGR=$(post /groups '{"members":["coordinator-claude","security-claude","observability-claude"]}')
 EG=$(echo "$EGR" | jq -r .group_id)
-if [ "$(curl -s "$A/roles/$ME/groups?include_empty=true" | jq -c "[.groups[] | select(.group_id==$EG) | .threads | length]")" = "[0]" ]; then
-  ok "role groups include_empty lists empty group"
-  eq "role groups omits empty group" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$EG)] | length")" 0
-else bad "role groups include_empty lists empty group" "group $EG has active threads or is missing"; fi
+eq "role groups lists empty group with members" "$(curl -s $A/roles/$ME/groups | jq -c "[.groups[] | select(.group_id==$EG) | [.members, (.threads|length)]]")" '[[["coordinator-claude","observability-claude","security-claude"],0]]'
 [ "$(echo "$EGR" | jq -r .existing)" = false ] && curl -s -o /dev/null -X DELETE -H 'X-Relay-Client: qa' "$A/groups/$EG"
 eq "post to archived 409"      "$(code -X POST $A/threads/$T/messages -H 'Content-Type: application/json' -d '{"sender_role":"coordinator-claude","body":"x"}')" 409
 eq "history still readable"    "$(curl -s $A/threads/$T/history | jq '.messages|length>0')" true

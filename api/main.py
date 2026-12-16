@@ -438,13 +438,14 @@ async def delete_group(group_id: int):
 
 
 @app.get("/roles/{role}/groups")
-async def role_groups(role: str, include_empty: bool = False):
-    """The role's current groups, each with its ACTIVE threads, read live:
-    sessions call this instead of keeping a copy in a memory file, which
-    goes stale. Read-only. Groups the role has left (left_at set) and
-    archived threads are left out, and so, by default, is a group with no
-    active threads, since there is nothing in it to post to or read; pass
-    include_empty=true to list every group the role is a member of."""
+async def role_groups(role: str):
+    """Every group the role is in, with its current members and its ACTIVE
+    threads, read live: sessions call this instead of keeping a copy in a
+    memory file, which goes stale. A group with no active threads is still
+    listed, with its members, so a session can start a thread in it (POST
+    /groups with the same member set reuses it). Read-only. Groups the role
+    has left (left_at set), members who have left, and archived threads are
+    left out."""
     async with pool.acquire() as conn:
         if not await conn.fetchval("SELECT 1 FROM roles WHERE role = $1", role):
             raise HTTPException(404, f"role {role} does not exist")
@@ -456,13 +457,24 @@ async def role_groups(role: str, include_empty: bool = False):
             "ORDER BY g.group_id, t.thread_id",
             role,
         )
+        member_rows = await conn.fetch(
+            "SELECT o.group_id, o.role "
+            "FROM group_members m JOIN `groups` g ON g.group_id = m.group_id "
+            "JOIN group_members o ON o.group_id = m.group_id AND o.left_at IS NULL "
+            "WHERE m.role = $1 AND m.left_at IS NULL AND g.status = 'active' "
+            "ORDER BY o.group_id, o.role",
+            role,
+        )
     groups: dict[int, dict] = {}
     for r in rows:
-        g = groups.setdefault(r["group_id"], {"group_id": r["group_id"], "threads": []})
+        g = groups.setdefault(r["group_id"],
+                              {"group_id": r["group_id"], "members": [], "threads": []})
         if r["thread_id"] is not None:
             g["threads"].append({"thread_id": r["thread_id"], "topic": r["topic"]})
-    return {"role": role,
-            "groups": [g for g in groups.values() if include_empty or g["threads"]]}
+    for r in member_rows:
+        if r["group_id"] in groups:
+            groups[r["group_id"]]["members"].append(r["role"])
+    return {"role": role, "groups": list(groups.values())}
 
 
 @app.get("/groups/{group_id}/members")
