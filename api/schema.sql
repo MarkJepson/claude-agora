@@ -115,6 +115,18 @@ CREATE TABLE IF NOT EXISTS job_runs (
 -- "attn_kind IS NOT NULL" scans the same way.
 CREATE INDEX IF NOT EXISTS messages_attn_idx ON messages (attn_kind, message_id);
 
+-- A group is a fixed set of members, found by its member key: SHA-256 (hex)
+-- of the member roles, sorted and joined with ','. Finding the group for a
+-- member set is then one probe of a unique index instead of grouping every
+-- group's members. Only an active group carries a key: anything that
+-- archives a group must set member_key to NULL. A UNIQUE index allows any
+-- number of NULLs, so the database refuses two keyed (active) groups with
+-- the same members. Groups made before the key existed are keyed once at
+-- startup (main.py, _backfill_member_keys); a NULL member_key only means
+-- "not found by member set".
+ALTER TABLE `groups` ADD COLUMN IF NOT EXISTS member_key CHAR(64) NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS groups_member_key ON `groups` (member_key);
+
 -- Sender identity for the operator's dashboard posts only. The operator
 -- isn't a role: they are never a group member, never bind and are never a
 -- recipient.

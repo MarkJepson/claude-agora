@@ -286,7 +286,7 @@ async def create_pool(url: str, min_size: int = 1, max_size: int = 4, wait_secon
 
 
 _CREATE_TABLE = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`?(\w+)`?", re.I)
-_CREATE_INDEX = re.compile(r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+`?(\w+)`?\s+ON\s+`?(\w+)`?", re.I)
+_CREATE_INDEX = re.compile(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+`?(\w+)`?\s+ON\s+`?(\w+)`?", re.I)
 _ALTER_TABLE = re.compile(r"ALTER\s+TABLE\s+`?(\w+)`?", re.I)
 _ADD_COLUMN_CLAUSE = re.compile(r"\s*ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+`?(\w+)`?", re.I)
 

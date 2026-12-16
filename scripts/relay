@@ -215,8 +215,28 @@ def get_role_groups(role: str) -> list[dict]:
     return _request("GET", f"/roles/{role}/groups")["groups"]
 
 
-def add_member(group_id: int, role: str) -> None:
-    _request("POST", f"/groups/{group_id}/members", json_body={"role": role})
+def new_thread(topic: str, members: list[str]) -> dict:
+    """Start a thread with exactly these members (include your own role):
+    the relay finds or creates the group with those members and creates
+    the thread in it. Returns thread_id, group_id, group_existing, members."""
+    if OPERATOR in members:
+        raise RelayError(
+            "The operator isn't a role: don't add them to a thread. Use "
+            "new-thread with just your own role and set --needs-operator instead."
+        )
+    return _request("POST", "/threads", json_body={"topic": topic, "members": members})
+
+
+def add_to_thread(thread_id: int, role: str, by: str) -> dict:
+    """Add a session to one thread: the relay moves the thread to the group
+    with its current members plus that session, and posts a notice as `by`."""
+    return _request("POST", f"/threads/{thread_id}/members", json_body={"role": role, "by": by})
+
+
+def remove_from_thread(thread_id: int, role: str, by: str) -> dict:
+    """Remove a session from one thread: the relay moves the thread to the
+    group with its remaining members, and posts a notice as `by`."""
+    return _request("DELETE", f"/threads/{thread_id}/members/{role}", params={"by": by})
 
 
 def create_thread(group_id: int, topic: str) -> int:
@@ -471,11 +491,20 @@ def _cmd_post(args) -> None:
 
 def _cmd_new_thread(args) -> None:
     role = resolve_role(args.role)
-    members = sorted({role, *args.members})
-    group_id, existing = create_or_get_group(members)
-    thread_id = create_thread(group_id, args.topic)
-    print(f"group {group_id} ({'existing' if existing else 'new'}, members: {', '.join(members)}), "
-          f"thread {thread_id}: \"{args.topic}\"")
+    r = new_thread(args.topic, sorted({role, *args.members}))
+    print(f"group {r['group_id']} ({'existing' if r['group_existing'] else 'new'}, "
+          f"members: {', '.join(r['members'])}), thread {r['thread_id']}: \"{args.topic}\"")
+
+
+def _cmd_thread_member(args, add: bool) -> None:
+    by = resolve_role(args.role)
+    r = (add_to_thread if add else remove_from_thread)(args.thread_id, args.member, by)
+    if not r.get("moved"):
+        print(f"{args.member} is already a member of thread {args.thread_id} (group {r['group_id']})")
+        return
+    print(f"thread {args.thread_id} moved to group {r['group_id']} "
+          f"({'existing' if r['group_existing'] else 'new'}, members: {', '.join(r['members'])}); "
+          f"notice #{r['notice_message_id']}")
 
 
 def _cmd_history(args) -> None:
@@ -591,10 +620,19 @@ def _cli() -> None:
     po.add_argument("--answers", type=int, help="message_id this reply answers (the operator's replies only)")
     po.set_defaults(func=_cmd_post)
 
-    nt = sub.add_parser("new-thread", help="get-or-create a group, then start a thread in it")
+    nt = sub.add_parser("new-thread", help="start a thread with these members (the relay finds or creates their group)")
     nt.add_argument("topic")
     nt.add_argument("--members", nargs="*", default=[], help="other roles besides your own")
     nt.set_defaults(func=_cmd_new_thread)
+
+    ad = sub.add_parser("add-to-thread", help="add a session to one thread (moves the thread to the group "
+                                               "with its members plus that session)")
+    ad.add_argument("thread_id", type=int); ad.add_argument("member")
+    ad.set_defaults(func=lambda a: _cmd_thread_member(a, add=True))
+
+    rm = sub.add_parser("remove-from-thread", help="remove a session from one thread (yourself, to leave it)")
+    rm.add_argument("thread_id", type=int); rm.add_argument("member")
+    rm.set_defaults(func=lambda a: _cmd_thread_member(a, add=False))
 
     hi = sub.add_parser("history", help="a thread's full history (short by default)")
     hi.add_argument("thread_id", type=int)
@@ -631,8 +669,6 @@ def _cli() -> None:
     dg.set_defaults(func=lambda a: delete_group(a.group_id))
     gm = sub.add_parser("members"); gm.add_argument("group_id", type=int)
     gm.set_defaults(func=lambda a: print(json.dumps(group_members(a.group_id))))
-    am = sub.add_parser("add-member"); am.add_argument("group_id", type=int); am.add_argument("role")
-    am.set_defaults(func=lambda a: add_member(a.group_id, a.role))
     ct = sub.add_parser("create-thread"); ct.add_argument("group_id", type=int); ct.add_argument("topic")
     ct.set_defaults(func=lambda a: print(json.dumps(create_thread(a.group_id, a.topic))))
     ft = sub.add_parser("find-thread"); ft.add_argument("group_id", type=int); ft.add_argument("topic")
