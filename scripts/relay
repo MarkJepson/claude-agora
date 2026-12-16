@@ -26,7 +26,6 @@ on another role's behalf (e.g. coordinator-claude's arbitrator duties).
 """
 import argparse
 import contextlib
-import datetime
 import http.client
 import io
 import json
@@ -210,9 +209,11 @@ def group_members(group_id: int) -> list[str]:
     return _request("GET", f"/groups/{group_id}/members")["members"]
 
 
-def get_role_groups(role: str) -> list[dict]:
-    """The role's groups, each with its active threads (see GET /roles/{role}/groups)."""
-    return _request("GET", f"/roles/{role}/groups")["groups"]
+def get_role_groups(role: str, include_empty: bool = False) -> list[dict]:
+    """The role's groups that have active threads, each with those threads
+    (see GET /roles/{role}/groups); include_empty adds the groups with none."""
+    query = "?include_empty=true" if include_empty else ""
+    return _request("GET", f"/roles/{role}/groups{query}")["groups"]
 
 
 def add_member(group_id: int, role: str) -> None:
@@ -507,13 +508,15 @@ def _cmd_show(args) -> None:
 
 
 def _cmd_groups(args) -> None:
-    """Prints your hub_groups.md in the protocol's format; pair with --out to
-    write it straight into your memory directory."""
-    groups = get_role_groups(resolve_role(args.role))
+    """Prints your groups and their active threads, live from the relay. Run
+    it whenever you need them rather than keeping a copy, which goes stale."""
+    groups = get_role_groups(resolve_role(args.role), include_empty=args.all)
     if args.full:
         print(json.dumps(groups, indent=2))
         return
-    print(f"Last refreshed: {datetime.date.today().isoformat()}\n")
+    if not groups:
+        print("No groups with active threads." if not args.all else "No groups.")
+        return
     for g in groups:
         print(f"- group {g['group_id']}")
         for t in g["threads"]:
@@ -604,8 +607,9 @@ def _cli() -> None:
     sh.add_argument("--full", action="store_true", help="print full JSON instead")
     sh.set_defaults(func=_cmd_show)
 
-    gr = sub.add_parser("groups", help="your groups and their active threads, as hub_groups.md "
-                                       "(write it with: relay --out <memory-dir>/hub_groups.md groups)")
+    gr = sub.add_parser("groups", help="your groups that have active threads, with those threads, "
+                                       "read live (no need to keep a copy)")
+    gr.add_argument("--all", action="store_true", help="also list groups with no active threads")
     gr.add_argument("--full", action="store_true", help="print JSON instead")
     gr.set_defaults(func=_cmd_groups)
 
